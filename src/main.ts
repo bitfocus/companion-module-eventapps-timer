@@ -19,19 +19,26 @@ export type TimerSchema = {
 export { UpgradeScripts }
 
 export default class TimerInstance extends InstanceBase<TimerSchema> {
-	config: TimerConfig = { host: '127.0.0.1', port: 8080, token: '', poll: 250 }
-	api: TimerApi = new TimerApi('127.0.0.1', 8080, '')
+	config: TimerConfig = { host: '', port: 8080, token: '', poll: 250 }
+	api: TimerApi = new TimerApi('', 8080, '')
 	state: TimerState = emptyState()
 	online = false
 
 	private timer: NodeJS.Timeout | undefined
 	private sig = ''
+	// Last status pushed to Companion — updateStatus() must fire on TRANSITIONS only
+	// (per-poll calls at 4x/s flood the Companion log; see the publishing playbook).
+	// lastFailMsg refines the guard: a CHANGED error message re-reports once (e.g.
+	// "fetch failed" -> "HTTP 401" while the operator is fixing the token), while an
+	// unchanged one stays suppressed at poll rate.
+	private lastStatus: 'ok' | 'fail' | 'badconfig' | '' = ''
+	private lastFailMsg = ''
 
 	async init(config: TimerConfig): Promise<void> {
 		this.config = config
 		this.api = new TimerApi(config.host, config.port, config.token)
 		this.rebuildDefinitions()
-		this.updateStatus(InstanceStatus.Connecting)
+		if (this.config.host) this.updateStatus(InstanceStatus.Connecting)
 		this.restartPolling()
 	}
 
@@ -44,6 +51,8 @@ export default class TimerInstance extends InstanceBase<TimerSchema> {
 		this.config = config
 		this.api = new TimerApi(config.host, config.port, config.token)
 		this.online = false
+		this.lastStatus = '' // reconfig → report the next status once, whatever it is
+		this.lastFailMsg = ''
 		this.sig = ''
 		this.rebuildDefinitions()
 		this.restartPolling()
@@ -63,6 +72,17 @@ export default class TimerInstance extends InstanceBase<TimerSchema> {
 
 	private restartPolling(): void {
 		if (this.timer) clearInterval(this.timer)
+		this.timer = undefined
+		// While unconfigured, do NOT poll at all: no timer, no HTTP requests — just a single
+		// bad_config status. Polling starts from configUpdated() once a host is entered.
+		// (Same behaviour the reviewers asked for on eventapps-cueplayer.)
+		if (!this.config.host) {
+			if (this.lastStatus !== 'badconfig') {
+				this.lastStatus = 'badconfig'
+				this.updateStatus(InstanceStatus.BadConfig, 'Set the Timer IP address')
+			}
+			return
+		}
 		const iv = Math.max(100, Number(this.config.poll) || 250)
 		this.timer = setInterval(() => void this.poll(), iv)
 		void this.poll()
@@ -70,13 +90,19 @@ export default class TimerInstance extends InstanceBase<TimerSchema> {
 
 	private async poll(): Promise<void> {
 		if (!this.config.host) {
-			this.updateStatus(InstanceStatus.BadConfig, 'Set the Timer IP address')
+			// Transition-guarded like every other status below: updateStatus() on EVERY poll
+			// (4x/s) floods the Companion log — report each state once, on the CHANGE only.
+			if (this.lastStatus !== 'badconfig') {
+				this.lastStatus = 'badconfig'
+				this.updateStatus(InstanceStatus.BadConfig, 'Set the Timer IP address')
+			}
 			return
 		}
 		try {
 			this.state = await this.api.fetchState()
-			if (!this.online) {
+			if (!this.online || this.lastStatus !== 'ok') {
 				this.online = true
+				this.lastStatus = 'ok'
 				this.updateStatus(InstanceStatus.Ok)
 			}
 			const sig = listSignature(this.state)
@@ -87,11 +113,18 @@ export default class TimerInstance extends InstanceBase<TimerSchema> {
 			this.setVariableValues(variableValues(this))
 			this.checkAllFeedbacks()
 		} catch (e) {
-			this.online = false
-			if (e instanceof HttpError && e.status === 401) {
-				this.updateStatus(InstanceStatus.BadConfig, 'Wrong or missing control token')
-			} else {
-				this.updateStatus(InstanceStatus.ConnectionFailure, String((e as Error).message))
+			// Only the FIRST failure (or a failure with a DIFFERENT message) reports; repeating
+			// the same error at poll rate would spam the log for as long as the app is down.
+			const msg = String((e as Error).message)
+			if (this.online || this.lastStatus !== 'fail' || msg !== this.lastFailMsg) {
+				this.online = false
+				this.lastStatus = 'fail'
+				this.lastFailMsg = msg
+				if (e instanceof HttpError && e.status === 401) {
+					this.updateStatus(InstanceStatus.BadConfig, 'Wrong or missing control token')
+				} else {
+					this.updateStatus(InstanceStatus.ConnectionFailure, msg)
+				}
 			}
 			this.setVariableValues(variableValues(this))
 		}
